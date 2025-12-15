@@ -1,0 +1,690 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <title>Alien Munchlands (GitHub Pages)</title>
+  <style>
+    :root{--bg:#0b0f14;--fg:#e9f6ff;}
+    html,body{height:100%;margin:0;background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial}
+    #wrap{display:grid;place-items:center;height:100%}
+    canvas{border-radius:16px;box-shadow:0 20px 60px rgba(0,0,0,.45)}
+    #hud{position:fixed;top:12px;left:12px;right:12px;display:flex;gap:10px;justify-content:space-between;pointer-events:none}
+    .pill{background:rgba(0,0,0,.35);border:1px solid rgba(255,255,255,.12);padding:8px 10px;border-radius:999px;font-size:14px;backdrop-filter:blur(6px)}
+    #help{position:fixed;bottom:12px;left:12px;right:12px;display:flex;justify-content:space-between;gap:10px;align-items:center}
+    #help .pill{pointer-events:auto}
+    button{pointer-events:auto;cursor:pointer;color:var(--fg);background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.18);padding:10px 12px;border-radius:12px;font-weight:650}
+    button:hover{background:rgba(255,255,255,.14)}
+  </style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="c" width="960" height="540"></canvas>
+</div>
+
+<div id="hud">
+  <div class="pill" id="score">Score: 0</div>
+  <div class="pill" id="size">Size: 1.0×</div>
+  <div class="pill" id="status">WASD/Arrows • Space: attack • Eat smaller critters • Boss: hit from behind 3×</div>
+</div>
+
+<div id="help">
+  <div class="pill">Alien Planet: spore fields, goo pools, and walking critters. Hold <b>Shift</b> to sprint.</div>
+  <div class="pill">
+    <button id="restart">Restart</button>
+    <button id="toggle">Camera: Follow</button>
+  </div>
+</div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height;
+
+  const $score = document.getElementById('score');
+  const $size  = document.getElementById('size');
+  const $status= document.getElementById('status');
+  const $restart = document.getElementById('restart');
+  const $toggle  = document.getElementById('toggle');
+
+  // ----- Input -----
+  const keys = new Set();
+  window.addEventListener('keydown', (e) => {
+    keys.add(e.key.toLowerCase());
+    if (['arrowup','arrowdown','arrowleft','arrowright',' '].includes(e.key.toLowerCase())) e.preventDefault();
+  }, {passive:false});
+  window.addEventListener('keyup', (e)=> keys.delete(e.key.toLowerCase()));
+
+  // ----- Utils -----
+  const rand = (a,b)=>a+Math.random()*(b-a);
+  const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+  const dist2=(ax,ay,bx,by)=> (ax-bx)**2 + (ay-by)**2;
+  const now=()=>performance.now();
+  const norm=(x,y)=>{const l=Math.hypot(x,y)||1;return [x/l,y/l];}
+  const lerp=(a,b,t)=>a+(b-a)*t;
+  const angleWrap=(a)=>{while(a<-Math.PI)a+=Math.PI*2;while(a>Math.PI)a-=Math.PI*2;return a;}
+
+  // ----- World -----
+  const world = { w: 2600, h: 1500 };
+  let cameraFollow = true;
+
+  // Alien ground tiles (procedural)
+  function drawGround(camX, camY){
+    // base gradient
+    const g = ctx.createRadialGradient(W*0.35, H*0.35, 20, W*0.35, H*0.35, 900);
+    g.addColorStop(0, '#1a2a2a');
+    g.addColorStop(0.55, '#0e1b22');
+    g.addColorStop(1, '#071018');
+    ctx.fillStyle = g;
+    ctx.fillRect(0,0,W,H);
+
+    // repeating "crust" grid
+    const tile = 120;
+    const offX = -((camX)%tile);
+    const offY = -((camY)%tile);
+    ctx.globalAlpha = 0.12;
+    for(let y=offY- tile; y<H+tile; y+=tile){
+      for(let x=offX- tile; x<W+tile; x+=tile){
+        // spore blotch
+        ctx.beginPath();
+        ctx.fillStyle = 'rgba(170,255,200,0.25)';
+        ctx.ellipse(x+tile*0.35, y+tile*0.55, 26, 16, Math.sin((x+y)*0.01)*0.7, 0, Math.PI*2);
+        ctx.fill();
+        // fissure line
+        ctx.strokeStyle = 'rgba(255,120,220,0.18)';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(x+20, y+rand(20,100));
+        ctx.bezierCurveTo(x+40,y+rand(10,110),x+80,y+rand(10,110),x+100,y+rand(20,100));
+        ctx.stroke();
+        // goo pool
+        ctx.fillStyle = 'rgba(90,180,255,0.14)';
+        ctx.beginPath();
+        ctx.ellipse(x+tile*0.72, y+tile*0.35, 18, 10, 0.2, 0, Math.PI*2);
+        ctx.fill();
+      }
+    }
+    ctx.globalAlpha = 1;
+
+    // vignette
+    ctx.globalAlpha = 0.25;
+    ctx.fillStyle = 'black';
+    ctx.fillRect(0,0,W,H);
+    ctx.globalAlpha = 1;
+  }
+
+  // ----- Entities -----
+  const player = {
+    x: world.w*0.45, y: world.h*0.55,
+    vx:0, vy:0,
+    size: 1.0,
+    r: 18,
+    score: 0,
+    face: 0,         // radians (direction you're facing)
+    attackCD: 0,
+    alive: true
+  };
+
+  function makeCritter(type){
+    // Types: "sporehog", "crystalkite", "mushmole", "glowpup", "slugram"
+    const base = rand(10, 26);
+    const scale = rand(0.8, 1.6);
+    const r = base*scale;
+    return {
+      kind: "critter",
+      type,
+      x: rand(40, world.w-40),
+      y: rand(40, world.h-40),
+      vx: 0, vy: 0,
+      r,
+      size: r/18,
+      face: rand(-Math.PI, Math.PI),
+      wig: rand(0, Math.PI*2),
+      alive: true,
+      fear: rand(0.6, 1.35) // how much they flee from bigger things
+    };
+  }
+
+  function makeBoss(){
+    return {
+      kind: "boss",
+      name: "Backstabber Brute",
+      x: world.w*0.72,
+      y: world.h*0.42,
+      vx:0, vy:0,
+      r: 70,
+      face: rand(-Math.PI, Math.PI),
+      hits: 0,          // needs 3
+      shrinkStage: 0,   // increases each hit
+      enraged: false,
+      alive: true
+    };
+  }
+
+  const critterTypes = ["sporehog","crystalkite","mushmole","glowpup","slugram"];
+  let critters = [];
+  let boss = null;
+
+  // ----- Drawing: “fun” alien walking creatures -----
+  function drawShadow(wx, wy, r){
+    ctx.globalAlpha = 0.22;
+    ctx.fillStyle = 'black';
+    ctx.beginPath();
+    ctx.ellipse(wx, wy + r*0.55, r*0.95, r*0.35, 0, 0, Math.PI*2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+
+  function drawLegs(wx, wy, r, face, t, n=4){
+    // simple wobble legs
+    ctx.strokeStyle = 'rgba(0,0,0,0.35)';
+    ctx.lineWidth = Math.max(2, r*0.08);
+    for(let i=0;i<n;i++){
+      const a = face + (i-(n-1)/2)*0.45;
+      const wob = Math.sin(t*0.012 + i*1.7) * (r*0.18);
+      const lx1 = wx + Math.cos(a)*r*0.25;
+      const ly1 = wy + Math.sin(a)*r*0.15;
+      const lx2 = wx + Math.cos(a)*r*0.55;
+      const ly2 = wy + Math.sin(a)*r*0.55 + wob*0.08;
+      ctx.beginPath();
+      ctx.moveTo(lx1,ly1);
+      ctx.lineTo(lx2,ly2);
+      ctx.stroke();
+    }
+  }
+
+  function drawCritter(c, t){
+    const wx = c.x, wy = c.y, r = c.r;
+    drawShadow(wx,wy,r);
+    drawLegs(wx,wy,r,c.face,t, 4);
+
+    ctx.save();
+    ctx.translate(wx,wy);
+    ctx.rotate(c.face);
+
+    // body palettes by type
+    let body = 'rgba(255,255,255,0.9)', accent='rgba(0,0,0,0.35)', glow='rgba(180,255,220,0.3)';
+    if(c.type==="sporehog"){ body='rgba(210,255,180,0.92)'; accent='rgba(120,60,180,0.45)'; glow='rgba(255,160,255,0.22)'; }
+    if(c.type==="crystalkite"){ body='rgba(180,230,255,0.92)'; accent='rgba(255,255,255,0.55)'; glow='rgba(120,220,255,0.22)'; }
+    if(c.type==="mushmole"){ body='rgba(255,200,170,0.92)'; accent='rgba(90,40,20,0.35)'; glow='rgba(255,210,120,0.18)'; }
+    if(c.type==="glowpup"){ body='rgba(170,255,245,0.92)'; accent='rgba(20,60,70,0.35)'; glow='rgba(80,255,220,0.28)'; }
+    if(c.type==="slugram"){ body='rgba(220,200,255,0.92)'; accent='rgba(40,20,80,0.38)'; glow='rgba(200,140,255,0.22)'; }
+
+    // aura
+    ctx.globalAlpha = 0.8;
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.ellipse(0,0, r*1.35, r*1.0, 0, 0, Math.PI*2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+
+    // body blob
+    ctx.fillStyle = body;
+    ctx.strokeStyle = 'rgba(0,0,0,0.25)';
+    ctx.lineWidth = Math.max(2, r*0.08);
+    ctx.beginPath();
+    ctx.ellipse(0,0, r*1.0, r*0.78, 0, 0, Math.PI*2);
+    ctx.fill(); ctx.stroke();
+
+    // dorsal spikes / crystals / cap
+    ctx.fillStyle = accent;
+    if(c.type==="crystalkite"){
+      for(let i=-2;i<=2;i++){
+        ctx.beginPath();
+        ctx.moveTo(i*r*0.22, -r*0.7);
+        ctx.lineTo(i*r*0.22 + r*0.18, -r*1.05);
+        ctx.lineTo(i*r*0.22 + r*0.36, -r*0.7);
+        ctx.closePath();
+        ctx.fill();
+      }
+    } else if (c.type==="mushmole"){
+      ctx.fillStyle = 'rgba(255,120,120,0.55)';
+      ctx.beginPath();
+      ctx.ellipse(-r*0.1, -r*0.55, r*0.95, r*0.55, 0, 0, Math.PI*2);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(255,255,255,0.55)';
+      for(let i=0;i<4;i++){
+        ctx.beginPath();
+        ctx.arc(-r*0.55 + i*r*0.35, -r*0.55, r*0.12, 0, Math.PI*2);
+        ctx.fill();
+      }
+    } else {
+      for(let i=0;i<3;i++){
+        ctx.beginPath();
+        ctx.ellipse(-r*0.35 + i*r*0.35, -r*0.75, r*0.18, r*0.28, 0, 0, Math.PI*2);
+        ctx.fill();
+      }
+    }
+
+    // eyes
+    ctx.fillStyle = 'rgba(0,0,0,0.65)';
+    ctx.beginPath(); ctx.arc(r*0.28, -r*0.08, Math.max(2, r*0.10), 0, Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.arc(r*0.48,  r*0.06, Math.max(2, r*0.08), 0, Math.PI*2); ctx.fill();
+
+    // little mouth
+    ctx.strokeStyle = 'rgba(0,0,0,0.35)';
+    ctx.lineWidth = Math.max(2, r*0.06);
+    ctx.beginPath();
+    ctx.arc(r*0.62, r*0.22, r*0.22, 0.15*Math.PI, 0.9*Math.PI);
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  function drawPlayer(t){
+    const wx = player.x, wy = player.y, r = player.r;
+    drawShadow(wx,wy,r);
+    drawLegs(wx,wy,r,player.face,t, 4);
+
+    ctx.save();
+    ctx.translate(wx,wy);
+    ctx.rotate(player.face);
+
+    // body (player is a cute "void-lizard")
+    ctx.fillStyle = 'rgba(120,255,200,0.95)';
+    ctx.strokeStyle = 'rgba(0,0,0,0.25)';
+    ctx.lineWidth = Math.max(2, r*0.08);
+    ctx.beginPath();
+    ctx.ellipse(0,0, r*1.05, r*0.8, 0, 0, Math.PI*2);
+    ctx.fill(); ctx.stroke();
+
+    // tail
+    ctx.fillStyle = 'rgba(90,230,180,0.95)';
+    ctx.beginPath();
+    ctx.moveTo(-r*0.9, 0);
+    ctx.quadraticCurveTo(-r*1.5, -r*0.2, -r*1.75, -r*0.55);
+    ctx.quadraticCurveTo(-r*1.45, -r*0.1, -r*1.15, 0);
+    ctx.quadraticCurveTo(-r*1.45, r*0.1, -r*1.75, r*0.55);
+    ctx.quadraticCurveTo(-r*1.5, r*0.2, -r*0.9, 0);
+    ctx.fill(); ctx.stroke();
+
+    // eyes
+    ctx.fillStyle = 'rgba(0,0,0,0.7)';
+    ctx.beginPath(); ctx.arc(r*0.45, -r*0.14, Math.max(2.5, r*0.11), 0, Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.arc(r*0.58,  r*0.06, Math.max(2.5, r*0.09), 0, Math.PI*2); ctx.fill();
+
+    // attack cone indicator (subtle)
+    if (player.attackCD > 0) {
+      ctx.globalAlpha = 0.25;
+      ctx.fillStyle = 'white';
+      ctx.beginPath();
+      ctx.moveTo(r*0.8, 0);
+      ctx.arc(0,0, r*1.65, -0.38, 0.38);
+      ctx.closePath();
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+
+    ctx.restore();
+  }
+
+  function drawBoss(t){
+    if(!boss || !boss.alive) return;
+    const wx=boss.x, wy=boss.y, r=boss.r;
+    drawShadow(wx,wy,r);
+    drawLegs(wx,wy,r,boss.face,t, 6);
+
+    ctx.save();
+    ctx.translate(wx,wy);
+    ctx.rotate(boss.face);
+
+    // body (spiky beetle-wolf)
+    const pulse = 0.65 + 0.35*Math.sin(t*0.004);
+    ctx.fillStyle = `rgba(${Math.round(255*0.55)},${Math.round(255*0.22)},${Math.round(255*0.75)},0.92)`;
+    ctx.strokeStyle = 'rgba(0,0,0,0.28)';
+    ctx.lineWidth = Math.max(3, r*0.06);
+    ctx.beginPath();
+    ctx.ellipse(0,0, r*1.15, r*0.82, 0, 0, Math.PI*2);
+    ctx.fill(); ctx.stroke();
+
+    // spikes
+    ctx.fillStyle = `rgba(255,255,255,${0.22 + 0.10*pulse})`;
+    for(let i=-3;i<=3;i++){
+      ctx.beginPath();
+      ctx.moveTo(i*r*0.22, -r*0.85);
+      ctx.lineTo(i*r*0.22 + r*0.12, -r*1.25);
+      ctx.lineTo(i*r*0.22 + r*0.24, -r*0.85);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // eyes
+    ctx.fillStyle = 'rgba(0,0,0,0.75)';
+    ctx.beginPath(); ctx.arc(r*0.55, -r*0.16, Math.max(4, r*0.10), 0, Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.arc(r*0.68,  r*0.10, Math.max(4, r*0.08), 0, Math.PI*2); ctx.fill();
+
+    // “weak spot” marker on back (behind) so it’s readable
+    ctx.globalAlpha = 0.9;
+    ctx.fillStyle = `rgba(120,255,200,${0.35 + 0.25*pulse})`;
+    ctx.beginPath();
+    ctx.ellipse(-r*0.65, 0, r*0.28, r*0.22, 0, 0, Math.PI*2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+
+    // hit pips (3)
+    ctx.globalAlpha = 0.8;
+    for(let i=0;i<3;i++){
+      ctx.fillStyle = i < boss.hits ? 'rgba(255,255,255,0.25)' : 'rgba(120,255,200,0.75)';
+      ctx.beginPath();
+      ctx.arc(-r*0.2 + i*r*0.22, r*0.72, r*0.08, 0, Math.PI*2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    ctx.restore();
+  }
+
+  // ----- Gameplay -----
+  function spawnCritters(n=28){
+    critters = [];
+    for(let i=0;i<n;i++){
+      critters.push(makeCritter(critterTypes[(Math.random()*critterTypes.length)|0]));
+    }
+  }
+
+  function setPlayerFromScore(){
+    // gentle growth curve
+    player.size = 1 + Math.min(3.4, Math.pow(player.score/900 + 0.12, 0.62));
+    player.r = 18 * player.size;
+  }
+
+  function reset(){
+    player.x = world.w*0.45; player.y = world.h*0.55;
+    player.vx = 0; player.vy = 0;
+    player.score = 0;
+    player.size = 1.0;
+    player.r = 18;
+    player.face = 0;
+    player.attackCD = 0;
+    player.alive = true;
+    spawnCritters(30);
+    boss = makeBoss();
+    $status.textContent = 'WASD/Arrows • Space: attack • Eat smaller critters • Boss: hit from behind 3×';
+  }
+
+  function critterAI(c, dt){
+    // wander + flee bigger things (player + boss)
+    c.wig += dt*0.003;
+    const wander = 0.35;
+    const speedBase = (0.9 + (18/c.r)) * 0.06;
+
+    // choose threat
+    let tx = player.x, ty = player.y, tr = player.r;
+    let threat = false;
+    const playerIsBigger = player.r > c.r * 1.08;
+    if (playerIsBigger) threat = true;
+
+    if (boss && boss.alive) {
+      const bossBigger = boss.r > c.r * 1.05;
+      const dB = dist2(c.x,c.y,boss.x,boss.y);
+      const dP = dist2(c.x,c.y,player.x,player.y);
+      if (bossBigger && dB < dP*1.15) { tx=boss.x; ty=boss.y; tr=boss.r; threat=true; }
+    }
+
+    // compute desired direction
+    let dx = Math.cos(c.face) * wander + Math.sin(c.wig)*0.2;
+    let dy = Math.sin(c.face) * wander + Math.cos(c.wig)*0.2;
+
+    if (threat) {
+      const awayX = c.x - tx, awayY = c.y - ty;
+      const [nx,ny] = norm(awayX,awayY);
+      dx = lerp(dx, nx, 0.85);
+      dy = lerp(dy, ny, 0.85);
+      c.face = Math.atan2(dy,dx);
+    } else {
+      // soft random turn
+      c.face += Math.sin(c.wig)*0.003;
+      dx = Math.cos(c.face);
+      dy = Math.sin(c.face);
+    }
+
+    // move
+    const fleeBoost = threat ? (1.1 + (tr/(c.r*2))*0.25) * c.fear : 1.0;
+    c.vx = lerp(c.vx, dx * speedBase * dt * fleeBoost, 0.08);
+    c.vy = lerp(c.vy, dy * speedBase * dt * fleeBoost, 0.08);
+    c.x += c.vx;
+    c.y += c.vy;
+
+    // keep in world
+    c.x = clamp(c.x, 30, world.w-30);
+    c.y = clamp(c.y, 30, world.h-30);
+  }
+
+  function bossAI(dt){
+    if(!boss || !boss.alive) return;
+    // Boss chases player, but tries to keep its back away (turning to face player).
+    const dx = player.x - boss.x, dy = player.y - boss.y;
+    const desired = Math.atan2(dy,dx);
+    let delta = angleWrap(desired - boss.face);
+    boss.face += clamp(delta, -0.04, 0.04) * (1 + boss.hits*0.25);
+
+    const dist = Math.hypot(dx,dy);
+    const speed = (boss.enraged ? 0.16 : 0.12) * dt * (1 + boss.hits*0.22);
+    const move = dist > 120 ? 1 : (dist > 70 ? 0.55 : 0.2);
+    boss.vx = Math.cos(boss.face) * speed * move;
+    boss.vy = Math.sin(boss.face) * speed * move;
+    boss.x += boss.vx;
+    boss.y += boss.vy;
+
+    boss.x = clamp(boss.x, 50, world.w-50);
+    boss.y = clamp(boss.y, 50, world.h-50);
+  }
+
+  function tryAttack(){
+    if(!player.alive) return;
+    if(player.attackCD > 0) return;
+    player.attackCD = 280; // ms
+
+    // Attack is a short arc in front of the player (melee swipe)
+    const arc = 0.55;
+    const range = player.r * 1.85;
+
+    // Check boss first (special rules)
+    if (boss && boss.alive) {
+      const dx = boss.x - player.x, dy = boss.y - player.y;
+      const d2 = dx*dx + dy*dy;
+      if (d2 < range*range) {
+        const angToBoss = Math.atan2(dy,dx);
+        const deltaFront = Math.abs(angleWrap(angToBoss - player.face));
+        if (deltaFront < arc) {
+          // Determine if player is behind boss:
+          // If player is in the boss's rear half-plane (angle diff near PI), it's a back hit.
+          const angBossToPlayer = Math.atan2(player.y - boss.y, player.x - boss.x);
+          const behindDiff = Math.abs(angleWrap(angBossToPlayer - boss.face)); // ~PI means behind
+          const isBehind = behindDiff > Math.PI*0.65;
+
+          if (isBehind) {
+            boss.hits += 1;
+            boss.shrinkStage += 1;
+
+            // shrink amount
+            const shrink = boss.r * 0.18;
+            boss.r = Math.max(24, boss.r - shrink);
+
+            // after 3 hits, boss is “defeated” but may still be edible conditionally
+            if (boss.hits >= 3) {
+              boss.enraged = false;
+              $status.textContent = 'Boss is weakened! If you’re bigger, you can eat it!';
+            } else {
+              boss.enraged = true;
+              $status.textContent = `Back hit! Boss shrinks (${boss.hits}/3). Keep hitting from behind.`;
+            }
+            return;
+          } else {
+            $status.textContent = 'Not from behind! Get around its back to hurt it.';
+          }
+        }
+      }
+    }
+  }
+
+  function eatLogic(){
+    // Eat critters smaller than you
+    for (const c of critters) {
+      if(!c.alive) continue;
+      const rr = player.r + c.r*0.85;
+      if (dist2(player.x,player.y,c.x,c.y) < rr*rr) {
+        const playerBigger = player.r >= c.r * 1.10;
+        if (playerBigger) {
+          c.alive = false;
+          const gain = Math.round(8 + c.r*1.8);
+          player.score += gain;
+          setPlayerFromScore();
+        } else {
+          // if you bump a bigger critter, small knockback
+          const dx = player.x - c.x, dy = player.y - c.y;
+          const [nx,ny] = norm(dx,dy);
+          player.vx += nx*0.9; player.vy += ny*0.9;
+        }
+      }
+    }
+
+    // Respawn eaten critters
+    const aliveCount = critters.filter(x=>x.alive).length;
+    if (aliveCount < 26) {
+      for(let i=0;i<(30-aliveCount);i++){
+        const nc = makeCritter(critterTypes[(Math.random()*critterTypes.length)|0]);
+        // spawn away from player
+        if (dist2(nc.x,nc.y,player.x,player.y) < 220*220) {
+          nc.x = clamp(nc.x + (Math.random()<0.5?-300:300), 40, world.w-40);
+          nc.y = clamp(nc.y + (Math.random()<0.5?-220:220), 40, world.h-40);
+        }
+        critters.push(nc);
+      }
+      critters = critters.filter(x=>x.alive).slice(-60);
+    }
+
+a
+
+    // Boss collision rules:
+    if (boss && boss.alive) {
+      const rr = player.r + boss.r*0.9;
+      if (dist2(player.x,player.y,boss.x,boss.y) < rr*rr) {
+        const canEatBoss = (boss.hits >= 3) && (player.r >= boss.r * 1.06);
+        const bossMuchBigger = boss.r >= player.r * 1.18;
+
+        if (canEatBoss) {
+          boss.alive = false;
+          player.score += 1200;
+          setPlayerFromScore();
+          $status.textContent = 'You ate the boss. Alien apex achieved.';
+        } else if (bossMuchBigger) {
+          player.alive = false;
+          $status.textContent = 'You got stomped. Restart to try again.';
+        } else {
+          // shove away
+          const dx = player.x - boss.x, dy = player.y - boss.y;
+          const [nx,ny] = norm(dx,dy);
+          player.vx += nx*1.2; player.vy += ny*1.2;
+        }
+      }
+    }
+  }
+
+  // ----- Main loop -----
+  let last = now();
+  function tick(){
+    const t = now();
+    const dt = clamp(t-last, 0, 33); // ms
+    last = t;
+
+    // Player movement
+    if (player.alive) {
+      let ax=0, ay=0;
+      if (keys.has('arrowleft')||keys.has('a')) ax -= 1;
+      if (keys.has('arrowright')||keys.has('d')) ax += 1;
+      if (keys.has('arrowup')||keys.has('w')) ay -= 1;
+      if (keys.has('arrowdown')||keys.has('s')) ay += 1;
+
+      const [nx,ny] = norm(ax,ay);
+      const moving = (ax||ay) ? 1 : 0;
+      const sprint = (keys.has('shift') ? 1.7 : 1.0);
+
+      // face direction when moving
+      if (moving) player.face = Math.atan2(ny,nx);
+
+      const accel = 0.020 * dt * sprint;
+      const maxV = (2.6 + player.size*0.5) * (keys.has('shift') ? 1.15 : 1.0);
+      player.vx += nx * accel;
+      player.vy += ny * accel;
+
+      // drag
+      const drag = 0.88;
+      player.vx *= Math.pow(drag, dt/16.6);
+      player.vy *= Math.pow(drag, dt/16.6);
+
+      // clamp
+      const v = Math.hypot(player.vx,player.vy);
+      if (v > maxV) { player.vx = player.vx/v*maxV; player.vy = player.vy/v*maxV; }
+
+      player.x += player.vx;
+      player.y += player.vy;
+
+      player.x = clamp(player.x, player.r, world.w-player.r);
+      player.y = clamp(player.y, player.r, world.h-player.r);
+
+      // attacks
+      if (keys.has(' ')) tryAttack();
+      if (player.attackCD > 0) player.attackCD -= dt;
+    }
+
+    // AI update
+    for (const c of critters) if (c.alive) critterAI(c, dt);
+    bossAI(dt);
+
+    // eating + collisions
+    if (player.alive) eatLogic();
+
+    // Camera
+    let camX = 0, camY = 0;
+    if (cameraFollow) {
+      camX = clamp(player.x - W/2, 0, world.w - W);
+      camY = clamp(player.y - H/2, 0, world.h - H);
+    }
+
+    // Draw
+    drawGround(camX, camY);
+
+    // world bounds hints
+    ctx.globalAlpha = 0.18;
+    ctx.strokeStyle = 'rgba(255,255,255,0.4)';
+    ctx.lineWidth = 3;
+    ctx.strokeRect(-camX+18, -camY+18, world.w-36, world.h-36);
+    ctx.globalAlpha = 1;
+
+    // translate to camera
+    ctx.save();
+    ctx.translate(-camX, -camY);
+
+    // draw critters
+    for (const c of critters) if (c.alive) drawCritter(c, t);
+
+    // draw boss
+    drawBoss(t);
+
+    // draw player last
+    drawPlayer(t);
+
+    ctx.restore();
+
+    // HUD
+    $score.textContent = `Score: ${player.score}`;
+    $size.textContent  = `Size: ${player.size.toFixed(1)}×`;
+
+    requestAnimationFrame(tick);
+  }
+
+  // UI
+  $restart.onclick = reset;
+  $toggle.onclick = () => {
+    cameraFollow = !cameraFollow;
+    $toggle.textContent = `Camera: ${cameraFollow ? 'Follow' : 'Fixed'}`;
+  };
+
+  reset();
+  requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>
